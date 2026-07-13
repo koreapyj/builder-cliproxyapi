@@ -1,0 +1,132 @@
+name: Mirror CLIProxyAPI release to GHCR
+
+on:
+  schedule:
+    - cron: '17 3 * * *'   # 03:17 UTC daily — avoid top-of-hour congestion
+  workflow_dispatch:       # manual "Run workflow" button on the Actions tab
+    inputs:
+      force:
+        description: 'Rebuild and push even if the tag already exists in GHCR'
+        type: boolean
+        default: false
+
+env:
+  UPSTREAM_REPO: router-for-me/CLIProxyAPI
+  IMAGE_NAME: cliproxyapi
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ${{ github.workflow }}
+  cancel-in-progress: false
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      new_release: ${{ steps.decide.outputs.new_release }}
+      tag: ${{ steps.latest.outputs.tag }}
+      sha: ${{ steps.latest.outputs.sha }}
+      build_date: ${{ steps.latest.outputs.build_date }}
+      image: ${{ steps.image.outputs.image }}
+    steps:
+      - name: Resolve lowercase image reference
+        id: image
+        run: |
+          echo "image=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/${IMAGE_NAME}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve latest upstream release
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          resp=$(curl -sSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${UPSTREAM_REPO}/releases/latest")
+          tag=$(echo "$resp" | jq -r '.tag_name')
+          if [ -z "$tag" ] || [ "$tag" = "null" ]; then
+            echo "::error::Could not resolve latest release tag for ${UPSTREAM_REPO}"
+            exit 1
+          fi
+          sha=$(curl -sSL -H "Authorization: Bearer ${GH_TOKEN}" \
+            -H "Accept: application/vnd.github+json" \
+            "https://api.github.com/repos/${UPSTREAM_REPO}/commits/${tag}" | jq -r '.sha')
+          echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+          echo "sha=${sha}" >> "$GITHUB_OUTPUT"
+          echo "build_date=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+          echo "Latest upstream release: ${tag} (${sha})"
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check whether the tag already exists in GHCR
+        id: decide
+        run: |
+          set -euo pipefail
+          image="${{ steps.image.outputs.image }}"
+          tag="${{ steps.latest.outputs.tag }}"
+          if [ "${{ inputs.force }}" = "true" ]; then
+            echo "Force rebuild requested — building ${image}:${tag} regardless of registry state."
+            echo "new_release=true" >> "$GITHUB_OUTPUT"
+          elif docker buildx imagetools inspect "${image}:${tag}" > /dev/null 2>&1; then
+            echo "Image ${image}:${tag} already exists — nothing to do."
+            echo "new_release=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "Image ${image}:${tag} not found — will build."
+            echo "new_release=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check
+    if: needs.check.outputs.new_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout upstream at release tag
+        uses: actions/checkout@v4
+        with:
+          repository: router-for-me/CLIProxyAPI
+          ref: ${{ needs.check.outputs.tag }}
+          persist-credentials: false
+
+      - name: Set up QEMU (arm64 emulation)
+        uses: docker/setup-qemu-action@v3
+        with:
+          platforms: arm64
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          build-args: |
+            VERSION=${{ needs.check.outputs.tag }}
+            COMMIT=${{ needs.check.outputs.sha }}
+            BUILD_DATE=${{ needs.check.outputs.build_date }}
+          tags: |
+            ${{ needs.check.outputs.image }}:${{ needs.check.outputs.tag }}
+            ${{ needs.check.outputs.image }}:latest
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.description=CLIProxyAPI ${{ needs.check.outputs.tag }} (built from https://github.com/router-for-me/CLIProxyAPI)
+            org.opencontainers.image.version=${{ needs.check.outputs.tag }}
+            org.opencontainers.image.revision=${{ needs.check.outputs.sha }}
+            org.opencontainers.image.created=${{ needs.check.outputs.build_date }}
